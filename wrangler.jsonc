@@ -3,7 +3,7 @@
   "main": "src/index.js",
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
-  "vars": { "APP_URL": "https://peppigminze.github.io/push-up/" },
+  "vars": { "APP_URL": "https://pushup.peppigminze.com/", "ORIGINS": "https://pushup.peppigminze.com https://peppigminze.github.io" },
   "durable_objects": { "bindings": [{ "name": "DEVICE", "class_name": "Device" }, { "name": "KEYS", "class_name": "Keys" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Device", "Keys"] }]
 }

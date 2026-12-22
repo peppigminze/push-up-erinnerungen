@@ -3,7 +3,7 @@ import { next, message } from './time.js';
 import { newVapid, send, unb64 } from './webpush.js';
 
 // Nur echte Push-Dienste, damit niemand den Dienst für andere Anfragen missbraucht
-const PUSH_HOSTS = /^(fcm\.googleapis\.com|web\.push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/;
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|jmt\d+\.google\.com|web\.push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/;
 
 /** Ein gemeinsames Schlüsselpaar, beim ersten Aufruf erzeugt. Der private Teil verlässt den Dienst nie. */
 export class Keys extends DurableObject {
@@ -75,7 +75,8 @@ function check(b) {
 
 export default {
   async fetch(req, env) {
-    const cors = { 'Access-Control-Allow-Origin': new URL(env.APP_URL).origin, 'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400', Vary: 'Origin' };
+    const allowed = env.ORIGINS.split(' '), origin = req.headers.get('Origin');
+    const cors = { 'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : allowed[0], 'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400', Vary: 'Origin' };
     const json = (body, status = 200) => Response.json(body, { status, headers: cors });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     const path = new URL(req.url).pathname;
