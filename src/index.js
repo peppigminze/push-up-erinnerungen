@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { next, message } from './time.js';
 import { newVapid, send, unb64 } from './webpush.js';
+import { TOPIC, after, event, stream, wire } from './ntfy.js';
 
 // Nur echte Push-Dienste, damit niemand den Dienst für andere Anfragen missbraucht
 const PUSH_HOSTS = /^(fcm\.googleapis\.com|jmt\d+\.google\.com|web\.push\.apple\.com|([a-z0-9-]+\.)*push\.services\.mozilla\.com|([a-z0-9-]+\.)*notify\.windows\.com)$/;
@@ -21,9 +22,35 @@ export class Device extends DurableObject {
   async save(d) {
     await this.ctx.storage.put('d', d);
     await this.plan(Date.now());
-    return next(Date.now(), d.times, d.tz)?.at ?? null;
+    return { next: next(Date.now(), d.times, d.tz)?.at ?? null, seen: await this.seen() };
   }
-  async remove() { await this.ctx.storage.deleteAlarm(); await this.ctx.storage.deleteAll(); }
+  /** Hat sich die ntfy-App in den letzten 15 Minuten gemeldet? */
+  async seen() { return this.ctx.getWebSockets().length > 0 || Date.now() - ((await this.ctx.storage.get('seen')) ?? 0) < 9e5; }
+  async inbox(since) {
+    const d = await this.ctx.storage.get('d');
+    if (d?.via !== 'ntfy') return null;
+    if (Date.now() - ((await this.ctx.storage.get('seen')) ?? 0) > 3e5) await this.ctx.storage.put('seen', Date.now());
+    return { messages: after((await this.ctx.storage.get('log')) ?? [], since), due: (await this.ctx.storage.get('due'))?.at ?? null };
+  }
+  /** WebSocket der ntfy-App. Schläft zwischen den Nachrichten und kostet dann nichts. */
+  async fetch(req) {
+    const url = new URL(req.url), topic = url.pathname.split('/')[1], box = await this.inbox(url.searchParams.get('since') ?? 'none');
+    if (!box) return new Response(null, { status: 404 });
+    const [client, mine] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(mine);
+    mine.send(JSON.stringify(event('open', topic)));
+    for (const m of box.messages) mine.send(wire(m));
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  webSocketMessage() {}
+  webSocketClose(ws) { try { ws.close(); } catch { /* schon zu */ } }
+  async post(msg, ttl) {
+    const { id } = await this.ctx.storage.get('d'), m = { ...event('message', `liegestuetze-${id}`), title: msg.title, message: msg.body, priority: 4, click: this.env.APP_URL, until: Date.now() + ttl * 1000 };
+    await this.ctx.storage.put('log', [...((await this.ctx.storage.get('log')) ?? []), m].slice(-10));
+    for (const ws of this.ctx.getWebSockets()) try { ws.send(wire(m)); } catch { /* Verbindung weg */ }
+    return 200;
+  }
+  async remove() { for (const ws of this.ctx.getWebSockets()) try { ws.close(1000, 'aus'); } catch { /* schon zu */ } await this.ctx.storage.deleteAlarm(); await this.ctx.storage.deleteAll(); }
   async plan(now) {
     const d = await this.ctx.storage.get('d'), due = d && next(now, d.times, d.tz);
     await this.ctx.storage.put('due', due ?? null);
@@ -32,6 +59,7 @@ export class Device extends DurableObject {
   async deliver(msg, ttl) {
     const d = await this.ctx.storage.get('d');
     if (!d) return 404;
+    if (d.via === 'ntfy') return this.post(msg, ttl);
     const vapid = await this.env.KEYS.getByName('main').vapid();
     const res = await send(d.sub, JSON.stringify(msg), vapid, this.env.APP_URL, ttl);
     if (res.status === 404 || res.status === 410) await this.remove(); // Abo wurde auf dem Handy beendet
@@ -60,15 +88,17 @@ export class Device extends DurableObject {
 
 function check(b) {
   const day = /^\d{4}-\d{2}-\d{2}$/;
-  const url = new URL(b.sub.endpoint);
-  if (url.protocol !== 'https:' || !PUSH_HOSTS.test(url.hostname) || url.port) throw new Error('endpoint');
-  if (unb64(b.sub.keys.p256dh).length !== 65 || unb64(b.sub.keys.auth).length !== 16) throw new Error('keys');
+  const via = b.via === 'ntfy' ? 'ntfy' : 'push', url = via === 'push' && new URL(b.sub.endpoint);
+  if (via === 'push') {
+    if (url.protocol !== 'https:' || !PUSH_HOSTS.test(url.hostname) || url.port) throw new Error('endpoint');
+    if (unb64(b.sub.keys.p256dh).length !== 65 || unb64(b.sub.keys.auth).length !== 16) throw new Error('keys');
+  }
   if (!Array.isArray(b.times) || b.times.length > 8 || !b.times.every((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t))) throw new Error('times');
   new Intl.DateTimeFormat('en', { timeZone: b.tz });
   const p = b.progress;
   if (!p || !day.test(p.day) || !Number.isInteger(p.count) || p.count < 0) throw new Error('progress');
   return {
-    sub: { endpoint: url.href, keys: { p256dh: b.sub.keys.p256dh, auth: b.sub.keys.auth } },
+    via, ...(url && { sub: { endpoint: url.href, keys: { p256dh: b.sub.keys.p256dh, auth: b.sub.keys.auth } } }),
     times: [...new Set(b.times)], tz: String(b.tz), progress: { day: p.day, count: p.count },
   };
 }
@@ -79,18 +109,28 @@ export default {
     const cors = { 'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : allowed[0], 'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '86400', Vary: 'Origin' };
     const json = (body, status = 200) => Response.json(body, { status, headers: cors });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    const path = new URL(req.url).pathname;
+    const { pathname: path, searchParams } = new URL(req.url);
     if (path === '/key' && req.method === 'GET') return json({ app: 'liegestuetz-jahr', key: (await env.KEYS.getByName('main').vapid()).pub });
+    const t = path.match(TOPIC);
+    if (t && req.method === 'GET') {
+      const dev = env.DEVICE.getByName(t[1]);
+      if (t[2] === 'auth') return json({ success: true });
+      if (t[2] === 'ws') return req.headers.get('Upgrade') === 'websocket' ? dev.fetch(req) : json({ error: 'WebSocket erwartet' }, 426);
+      const topic = path.split('/')[1], since = searchParams.get('since') ?? 'none', box = await dev.inbox(since);
+      if (!box) return json({ error: 'Kanal unbekannt' }, 404);
+      const poll = searchParams.has('poll');
+      return new Response(poll ? box.messages.map((x) => wire(x) + '\n').join('') : stream(dev, topic, since, box), { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' } });
+    }
     const m = path.match(/^\/device\/([a-f0-9]{32})(\/test)?$/);
     if (!m) return json({ error: 'Nicht gefunden' }, 404);
     const dev = env.DEVICE.getByName(m[1]);
-    if (m[2] && req.method === 'POST') { const status = await dev.test(); return json({ status }, status < 300 ? 200 : status === 429 ? 429 : 502); }
+    if (m[2] && req.method === 'POST') { const status = await dev.test(); return json({ status, seen: await dev.seen() }, status < 300 ? 200 : status === 429 ? 429 : 502); }
     if (!m[2] && req.method === 'DELETE') { await dev.remove(); return json({ ok: true }); }
     if (!m[2] && req.method === 'PUT') {
       const raw = await req.text();
       if (raw.length > 4000) return json({ error: 'Zu gross' }, 413);
       let d; try { d = check(JSON.parse(raw)); } catch { return json({ error: 'Ungültig' }, 400); }
-      return json({ next: await dev.save(d) });
+      return json(await dev.save({ ...d, id: m[1] }));
     }
     return json({ error: 'Nicht erlaubt' }, 405);
   },
